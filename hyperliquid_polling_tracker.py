@@ -30,6 +30,12 @@ except ImportError:
 
 CONFIG_FILE = os.path.join(os.path.dirname(__file__), "hl_tracker_config.json")
 DB_FILE = os.path.join(os.path.dirname(__file__), "seen_trades.json")
+# 现货市场编号 -> 币对名的映射缓存。
+# 必须落盘：GitHub Actions 每轮都是全新进程，内存缓存活不过一次运行。
+SPOT_CACHE_FILE = os.path.join(os.path.dirname(__file__), "spot_names_cache.json")
+
+# 记录本轮没查到的现货编号，结束时统一打印，避免每笔成交刷一行日志
+_UNRESOLVED_SPOT = set()
 
 def load_config():
     if not os.path.exists(CONFIG_FILE):
@@ -394,6 +400,158 @@ def fetch_user_fills(address, lookback_seconds=2 * 60 * 60):
     all_fills.sort(key=lambda x: x.get("time", 0), reverse=True)
     return all_fills, None
 
+def fetch_spot_name_map():
+    """
+    从 Hyperliquid spotMeta 构建 '@<市场编号>' -> 'BASE/QUOTE' 的映射。
+
+    为什么必须有这一层：
+      userFills / userFillsByTime 返回的 coin 字段，对现货成交给的是市场编号
+      的字符串形式 '@107'，而不是币名。只有永续合约才直接给 'HYPE' 这种真名。
+
+    为什么不能直接用 universe[].name：
+      当前 spotMeta 共 361 个现货市场，其中 360 个的 name 字段本身就写着 '@107'
+      这种占位符 —— 直接取用等于没修。必须拿 universe[].tokens 里的 token index
+      回到 tokens 表反查真名。
+
+    返回 (映射字典, 错误信息)。失败时映射为 None，由调用方决定降级策略。
+    """
+    url = "https://api.hyperliquid.xyz/info"
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    }
+    payload = {"type": "spotMeta"}
+    last_err = ""
+
+    for attempt in range(3):
+        try:
+            resp = requests.post(url, json=payload, headers=headers, timeout=15)
+            if resp.status_code != 200:
+                last_err = f"Status {resp.status_code}: {resp.text[:200]}"
+                print(f"spotMeta fetch failed attempt {attempt+1}: {last_err}")
+                time.sleep(2)
+                continue
+
+            data = resp.json()
+            if not isinstance(data, dict):
+                last_err = f"Unexpected payload type: {type(data).__name__}"
+                print(f"spotMeta fetch failed attempt {attempt+1}: {last_err}")
+                time.sleep(2)
+                continue
+
+            tokens = data.get("tokens") or []
+            universe = data.get("universe") or []
+            if not tokens or not universe:
+                last_err = "spotMeta returned empty tokens/universe"
+                print(f"spotMeta fetch failed attempt {attempt+1}: {last_err}")
+                time.sleep(2)
+                continue
+
+            # token index -> token name
+            token_name = {}
+            for t in tokens:
+                try:
+                    token_name[int(t.get("index"))] = str(t.get("name") or "").strip()
+                except (TypeError, ValueError):
+                    continue
+
+            name_map = {}
+            for u in universe:
+                try:
+                    market_id = int(u.get("index"))
+                except (TypeError, ValueError):
+                    continue
+                raw_name = str(u.get("name") or "").strip()
+                pair = u.get("tokens") or []
+
+                if raw_name and not raw_name.startswith("@"):
+                    # 少数 canonical 市场（如 PURR/USDC）自带真名，直接用
+                    display = raw_name
+                elif len(pair) >= 2:
+                    base = token_name.get(int(pair[0]), "")
+                    quote = token_name.get(int(pair[1]), "")
+                    if base and quote:
+                        display = f"{base}/{quote}"
+                    elif base:
+                        display = base
+                    else:
+                        display = ""
+                else:
+                    display = ""
+
+                if display:
+                    name_map[f"@{market_id}"] = display
+
+            if not name_map:
+                last_err = "spotMeta parsed into an empty map"
+                print(f"spotMeta fetch failed attempt {attempt+1}: {last_err}")
+                time.sleep(2)
+                continue
+
+            return name_map, None
+        except Exception as e:
+            last_err = str(e)
+            print(f"spotMeta exception attempt {attempt+1}: {last_err}")
+            time.sleep(2)
+
+    return None, last_err or "unknown error"
+
+
+def load_spot_name_cache():
+    """读取上一轮成功构建的现货映射缓存。"""
+    if not os.path.exists(SPOT_CACHE_FILE):
+        return {}
+    try:
+        with open(SPOT_CACHE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            cached = data.get("map")
+            if isinstance(cached, dict):
+                return {str(k): str(v) for k, v in cached.items()}
+    except Exception as e:
+        print(f"Warning: Failed to load spot name cache: {e}")
+    return {}
+
+
+def save_spot_name_cache(name_map):
+    """把映射写入缓存文件，供 spotMeta 拉取失败时降级使用。"""
+    import shutil
+    try:
+        temp_file = SPOT_CACHE_FILE + ".tmp"
+        with open(temp_file, "w", encoding="utf-8") as f:
+            json.dump({
+                "updated_at": int(time.time() * 1000),
+                "count": len(name_map),
+                "map": name_map,
+            }, f, ensure_ascii=False, indent=0)
+        shutil.move(temp_file, SPOT_CACHE_FILE)
+    except Exception as e:
+        print(f"Warning: Failed to save spot name cache: {e}")
+
+
+def resolve_coin_name(coin, spot_map):
+    """
+    把成交里的 coin 字段翻译成可读币名。
+
+    规则：
+      - 不以 '@' 开头（永续合约）  -> 原样返回 'HYPE'
+      - '@107' 查得到映射          -> 'HYPE/USDC'
+      - '@272' 查不到              -> 'SPOT#272'（明确是编号，绝不冒充币名）
+    """
+    raw = str(coin or "").strip()
+    if not raw:
+        return "未知代币"
+    if not raw.startswith("@"):
+        return raw
+
+    mapped = spot_map.get(raw) if spot_map else None
+    if mapped:
+        return mapped
+
+    _UNRESOLVED_SPOT.add(raw)
+    return f"SPOT#{raw[1:]}"
+
+
 def fetch_position_state(address):
     """获取地址当前持仓快照，用于检测「全部平仓/大幅减仓」等关键事件。"""
     url = "https://api.hyperliquid.xyz/info"
@@ -483,7 +641,7 @@ def format_position_change_alert(address, label, prev, curr):
 
     return "\n".join(lines)
 
-def format_fill_message(wallet_label, address, fills):
+def format_fill_message(wallet_label, address, fills, spot_map=None):
     lines = []
     short_addr = f"{address[:6]}...{address[-4:]}"
     lines.append(f"👤 <b>{wallet_label}</b> (<code>{short_addr}</code>)")
@@ -495,7 +653,8 @@ def format_fill_message(wallet_label, address, fills):
     sorted_fills = sorted(fills, key=lambda x: x.get("time", 0))
     
     for fill in sorted_fills:
-        coin = fill.get("coin", "未知代币")
+        # 现货成交的 coin 是 '@<市场编号>'，必须翻译；否则播报里会出现 '@272' 这种看不懂的代号
+        coin = resolve_coin_name(fill.get("coin"), spot_map or {})
         side = fill.get("side", "")
         direction = fill.get("dir", "")
         if not direction:
@@ -612,10 +771,27 @@ def main():
     finally:
         if hasattr(signal, 'SIGALRM'):
             signal.alarm(0)  # 取消超时
+        if _UNRESOLVED_SPOT:
+            preview = sorted(_UNRESOLVED_SPOT)[:20]
+            print(f"Warning: {len(_UNRESOLVED_SPOT)} 个现货编号未能翻译成币名（可能为新上架市场）: {preview}")
 
 def _main_impl():
     seen_tids, last_update_id, position_state = load_seen_trades_and_offset()
     new_update_id = process_telegram_commands(last_update_id, seen_tids)
+
+    # 现货市场编号 -> 币对名。必须在任何播报格式化之前准备好，
+    # 否则现货成交会以 '@272' 这种编号形式播出去。
+    spot_map = load_spot_name_cache()
+    fresh_spot_map, spot_err = fetch_spot_name_map()
+    if fresh_spot_map:
+        if fresh_spot_map != spot_map:
+            spot_map = fresh_spot_map
+            save_spot_name_cache(spot_map)
+        print(f"现货名称映射就绪：{len(spot_map)} 个市场")
+    else:
+        print(f"Warning: spotMeta 拉取失败（{spot_err}），降级使用本地缓存 {len(spot_map)} 条")
+        if not spot_map:
+            print("Warning: 无现货映射缓存，现货成交将显示为 SPOT#<编号>")
 
     config = load_config()
     addresses = config.get("monitored_addresses", [])
@@ -765,7 +941,7 @@ def _main_impl():
 
             for addr, data in all_new_fills_by_wallet.items():
                 try:
-                    block_text = format_fill_message(data["label"], addr, data["fills"])
+                    block_text = format_fill_message(data["label"], addr, data["fills"], spot_map)
                     msg_blocks.append(block_text)
                 except Exception as e:
                     errors.append(f"[{data['label']}] 格式化错误: {e}")
