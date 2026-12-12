@@ -1,23 +1,5 @@
 {
   "seen_tids": {
-    "670717958625185": 1797064220416,
-    "195856019409925": 1797064197871,
-    "829573804072062": 1797064186177,
-    "73452271365495": 1797064099631,
-    "24681101829060": 1797064077316,
-    "297183695410190": 1797064000558,
-    "93560381925368": 1797063962271,
-    "952242128854725": 1797063891271,
-    "482276908432334": 1797063836885,
-    "300985792114839": 1797063066204,
-    "638078302767830": 1797063011837,
-    "95143387328994": 1797063000077,
-    "93400095089358": 1797062988231,
-    "348202227258012": 1797062896985,
-    "678965899489893": 1797062896985,
-    "963650590350856": 1797062885051,
-    "580526263606278": 1797062885051,
-    "153410505852362": 1797062565148,
     "88376035612656": 1797066043336,
     "965744015112441": 1797066031759,
     "274666665724580": 1797066019894,
@@ -180,7 +162,9 @@
     "908984391871187": 1797075839976,
     "804786105463568": 1797075543631,
     "230613481627250": 1797075472086,
-    "1065956280977998": 1797075460173
+    "1065956280977998": 1797075460173,
+    "444521775090657": 1797078609159,
+    "1093421146849051": 1797077395711
   },
   "last_update_id": 104646843,
   "position_state": {
@@ -191,18 +175,18 @@
     },
     "0xeeaf4055e581dae6a4eaea0a66181ecb207787f1": {
       "position_count": 2,
-      "total_notional": 16782.289722,
-      "account_value": 5207.710637
+      "total_notional": 16785.62572,
+      "account_value": 5211.046635
     },
     "0x782e432267376f377585fc78092d998f8442ab83": {
       "position_count": 1,
-      "total_notional": 109732.5,
-      "account_value": 9001.946371
+      "total_notional": 109890.0,
+      "account_value": 8844.446371
     },
     "0x45d26f28196d226497130c4bac709d808fed4029": {
       "position_count": 48,
-      "total_notional": 87062194.71462294,
-      "account_value": 18109800.444682
+      "total_notional": 87158718.718026,
+      "account_value": 18013276.441279
     },
     "0x477296b8f5f5525be26e5c0a82eb0dd24da3949f": {
       "position_count": 0,
@@ -216,8 +200,8 @@
     },
     "0x1ce17ec5fe114457a3867b33c0117c15f04ad56d": {
       "position_count": 3,
-      "total_notional": 16476.472713,
-      "account_value": 3177.492328
+      "total_notional": 16506.5274,
+      "account_value": 3207.547015
     },
     "0x1bbfb3a33600338d5a948618189649a4588d5fc4": {
       "position_count": 0,
@@ -226,8 +210,8 @@
     },
     "0xbe19541903f64af97bcf8436f4d15bf3a56b8bd1": {
       "position_count": 6,
-      "total_notional": 6918765.839567998,
-      "account_value": 2762801.011309
+      "total_notional": 6931669.431437,
+      "account_value": 2749897.41944
     },
     "0x7c976f00e84db0b44f945fc6d7fad34b43150a1a": {
       "position_count": 0,
@@ -241,8 +225,8 @@
     },
     "0xfdf891f2b214a4c9374d26595ec6d4080262e381": {
       "position_count": 1,
-      "total_notional": 100317.0,
-      "account_value": 44369.865641
+      "total_notional": 99969.0,
+      "account_value": 44021.865641
     },
     "0xdd14cee0b16ccde99e5fcf4956f7d611ab07d07a": {
       "position_count": 0,
@@ -251,8 +235,8 @@
     },
     "0x77fee2df7bad4f1db93052fa82bf78eaab771a16": {
       "position_count": 3,
-      "total_notional": 119.387857,
-      "account_value": 10739.168729
+      "total_notional": 119.18120400000001,
+      "account_value": 10739.375382
     },
     "0xdd9f274410c8c704bdbb599dce6c4fb34be4f50a": {
       "position_count": 0,
@@ -266,8 +250,8 @@
     },
     "0x031f72deb03c509af42624ddcd1f63fce5ecb220": {
       "position_count": 2,
-      "total_notional": 1784268.450603,
-      "account_value": 310563.507165
+      "total_notional": 1786917.28416,
+      "account_value": 313212.340722
     },
     "0xf21d494bb47339f399267c5519cbe11da0753b2d": {
       "position_count": 0,
@@ -276,18 +260,18 @@
     },
     "0xfeec88b13fc0be31695069f02bac18538a154e9c": {
       "position_count": 3,
-      "total_notional": 7263612.940636,
-      "account_value": 605424.798702
+      "total_notional": 7273107.60659,
+      "account_value": 595930.132748
     },
     "0x404ca2035b37bf2e83505134ebcf8d03babb5f03": {
       "position_count": 23,
-      "total_notional": 5109042.629318001,
-      "account_value": 692631.601128
+      "total_notional": 5115758.796793002,
+      "account_value": 694221.280105
     },
     "0x08c14b32c8a48894e4b933090ebcc9ce33b21135": {
       "position_count": 8,
-      "total_notional": 2736513.303523,
-      "account_value": 361521.654544
+      "total_notional": 2730812.727165,
+      "account_value": 355982.319786
     },
     "0x89636bd66c3082f6e48175d75b9a485df07de77a": {
       "position_count": 0,
@@ -301,13 +285,13 @@
     },
     "0x8e096995c3e4a3f0bc5b3ea1cba94de2aa4d70c9": {
       "position_count": 2,
-      "total_notional": 11115290.561123,
-      "account_value": 972550.7281
+      "total_notional": 11129040.80383,
+      "account_value": 958800.485393
     },
     "0x5f94a51948d2376ad34a6fadfa2544e651b74b96": {
       "position_count": 22,
-      "total_notional": 14841293.819108002,
-      "account_value": 2829403.603893
+      "total_notional": 14852963.303033004,
+      "account_value": 2802483.351548
     },
     "0x6859da14835424957a1e6b397d8026b1d9ff7e1e": {
       "position_count": 22,
