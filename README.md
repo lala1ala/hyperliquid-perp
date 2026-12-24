@@ -102,7 +102,7 @@ git push -u origin main
 
 2026-12-24 出现过一次「⚠️ 获取警告：API 错误 / 持仓快照错误：Status 429: null / 429 Client Error: Too Many Requests」，整批钱包都失败。
 
-**原因**：Hyperliquid 对 REST 的限流是**按 IP 的聚合 weight，1200/分钟**（`userFillsByTime` 一次 20 权重，另加每 20 条成交 +1；`clearinghouseState` 只有 2）。脚本每轮要为每个地址发 2 个请求，25 个地址 ≈ 51 次 `/info` ≈ 600+ 权重；原来 3 个线程无节流并发打完，几秒就吃光这一分钟的额度；429 之后也只是「3 次 × 固定睡 2 秒」，三次全落在同一个限流窗口里。GitHub Actions 的出口 IP 还是共享的，更容易撞到。
+**原因**：Hyperliquid 对 REST 的限流是**按 IP 的聚合 weight，1200/分钟**（`userFillsByTime` 一次 20 权重，另加每 20 条成交 +1；`clearinghouseState` 只有 2）。脚本每轮要为每个地址发 2 个请求，25 个地址 ≈ 51 次 `/info` ≈ 550–600+ 权重；原来 3 个线程无节流并发打完，几秒内就突发 600+ 权重，而 429 之后也只是「3 次 × 固定睡 2 秒」，三次全落在同一个限流窗口里。GitHub Actions 的出口 IP 是共享的，别的任务也在消耗同一份 1200/分钟的额度，所以更容易撞 429。
 
 **已改**（`hyperliquid_polling_tracker.py` 里的 `hl_info_post` / `_HLRateLimiter`）：
 - 所有 `/info` 请求共享一个全局限速器：相邻两次发起至少间隔 `HL_MIN_INTERVAL = 2.0` 秒（一轮 51 次 ≈ 100 秒）；

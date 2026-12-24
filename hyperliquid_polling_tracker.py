@@ -46,8 +46,9 @@ _UNRESOLVED_SPOT = set()
 # 背景：Hyperliquid 对 REST 请求的限流是「按 IP 的聚合 weight，1200 / 分钟」，
 #   - userFillsByTime：基础 weight 20，另外每返回 20 条成交再加 1；
 #   - clearinghouseState：weight 2；spotMeta：weight 20。
-# 本脚本每轮要为 25 个地址各发 2 个请求（+1 个 spotMeta）≈ 51 次 /info ≈ 600+ weight。
-# 原来 3 个线程无任何节流地并发打出去，几秒内就吃光这一分钟的额度；
+# 本脚本每轮要为 25 个地址各发 2 个请求（+1 个 spotMeta）≈ 51 次 /info ≈ 550–600+ weight；
+# 且 GitHub Actions 的出口 IP 是共享的，同一 IP 上别的任务也在消耗同一份 1200/分钟的额度。
+# 原来 3 个线程无任何节流地并发打出去，几秒内就突发 600+ weight；
 # 而 429 之后的重试只是「3 次 × 固定睡 2 秒」，三次全落在同一个限流窗口里，
 # 于是整批钱包全部失败（2026-12-24 的「获取警告」）。
 #
