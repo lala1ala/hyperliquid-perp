@@ -2,8 +2,11 @@ import os
 import sys
 import time
 import json
+import random
+import threading
 import requests
 from datetime import datetime
+from email.utils import parsedate_to_datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # 强制 stdout 使用 UTF-8 编码
@@ -36,6 +39,148 @@ SPOT_CACHE_FILE = os.path.join(os.path.dirname(__file__), "spot_names_cache.json
 
 # 记录本轮没查到的现货编号，结束时统一打印，避免每笔成交刷一行日志
 _UNRESOLVED_SPOT = set()
+
+# ---------------------------------------------------------------------------
+# 全局请求节流 / 限流（2026-12-24 修复「获取警告 / 429 Too Many Requests」）
+#
+# 背景：Hyperliquid 对 REST 请求的限流是「按 IP 的聚合 weight，1200 / 分钟」，
+#   - userFillsByTime：基础 weight 20，另外每返回 20 条成交再加 1；
+#   - clearinghouseState：weight 2；spotMeta：weight 20。
+# 本脚本每轮要为 25 个地址各发 2 个请求（+1 个 spotMeta）≈ 51 次 /info ≈ 600+ weight。
+# 原来 3 个线程无任何节流地并发打出去，几秒内就吃光这一分钟的额度；
+# 而 429 之后的重试只是「3 次 × 固定睡 2 秒」，三次全落在同一个限流窗口里，
+# 于是整批钱包全部失败（2026-12-24 的「获取警告」）。
+#
+# 修法：
+#   1) 所有 /info 请求都经过同一个全局限速器：相邻两次「发起」至少间隔 HL_MIN_INTERVAL 秒；
+#   2) 429 时优先读 Retry-After，没有就指数退避（4→8→16→32→60 秒，加随机抖动），
+#      且让全局进入冷却 —— 其余线程一起等，不再继续往墙上撞；
+#   3) 5xx / 网络异常同样指数退避；其它 4xx（参数错误等）不重试；
+#   4) 整轮有时间预算 HL_RUN_BUDGET_SECONDS（14 分钟，小于 20 分钟的 SIGALRM 上限），
+#      超预算宁可带着错误报告退出，也不挂着不走。
+# ---------------------------------------------------------------------------
+HL_INFO_URL = "https://api.hyperliquid.xyz/info"
+HL_HEADERS = {
+    "Content-Type": "application/json",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+}
+HL_MIN_INTERVAL = 2.0             # 相邻两次 /info 发起的最小间隔（秒）：51 次 ≈ 102 秒一轮
+HL_MAX_ATTEMPTS = 8               # 单个请求最多尝试次数（429 / 5xx / 网络异常）
+HL_BACKOFF_BASE = 4.0             # 429 且无 Retry-After 时的指数退避基数（秒）
+HL_BACKOFF_MAX = 60.0             # 单次退避上限（秒）
+HL_RUN_BUDGET_SECONDS = 14 * 60   # 整轮时间预算（秒）
+HL_REQUEST_DEADLINE = None        # 本轮截止时刻（time.monotonic()），None 表示不限
+
+
+class _HLRateLimiter:
+    """线程安全的全局节流器：串行化 /info 的发起节奏 + 429 时全体冷却。"""
+
+    def __init__(self, min_interval):
+        self.min_interval = min_interval
+        self._lock = threading.Lock()
+        self._next_slot = 0.0
+        self._cooldown_until = 0.0
+
+    def acquire(self):
+        """阻塞直到轮到自己发请求：冷却已过，且距上一次发起 >= min_interval。"""
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                if now < self._cooldown_until:
+                    target = self._cooldown_until
+                    reserved = False
+                else:
+                    target = max(now, self._next_slot)
+                    if target <= now:
+                        self._next_slot = now + self.min_interval
+                        return
+                    self._next_slot = target + self.min_interval
+                    reserved = True
+            while True:
+                remaining = target - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(remaining, 0.5))
+            if reserved:
+                with self._lock:
+                    if time.monotonic() >= self._cooldown_until:
+                        return
+
+    def penalize(self, seconds):
+        """收到 429 后让所有线程一起冷却至少 seconds 秒。"""
+        with self._lock:
+            until = time.monotonic() + seconds
+            if until > self._cooldown_until:
+                self._cooldown_until = until
+            if self._next_slot < self._cooldown_until:
+                self._next_slot = self._cooldown_until
+
+
+HL_LIMITER = _HLRateLimiter(HL_MIN_INTERVAL)
+
+
+def _parse_retry_after(value):
+    """解析 Retry-After（秒数或 HTTP 日期）；解析不了返回 None。"""
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        pass
+    try:
+        dt = parsedate_to_datetime(value)
+        return max(0.0, dt.timestamp() - time.time())
+    except Exception:
+        return None
+
+
+def hl_info_post(payload, timeout=15, desc=""):
+    """带全局节流与退避重试的 POST /info。返回 (data, err)；成功时 err 为 None。"""
+    last_err = ""
+    attempts = 0
+    for attempt in range(1, HL_MAX_ATTEMPTS + 1):
+        if HL_REQUEST_DEADLINE is not None and time.monotonic() > HL_REQUEST_DEADLINE:
+            print(f"{desc} 放弃重试：超出本轮时间预算（上次错误：{last_err or '无'}）")
+            break
+        HL_LIMITER.acquire()
+        attempts = attempt
+        try:
+            resp = requests.post(HL_INFO_URL, json=payload, headers=HL_HEADERS, timeout=timeout)
+            code = resp.status_code
+            if code == 200:
+                try:
+                    return resp.json(), None
+                except ValueError as e:
+                    last_err = f"响应不是合法 JSON: {e}"
+                    print(f"{desc} attempt {attempt}/{HL_MAX_ATTEMPTS}: {last_err}")
+            elif code == 429:
+                last_err = f"Status 429: {resp.text[:200]}"
+                retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+                wait = retry_after if retry_after is not None else min(
+                    HL_BACKOFF_MAX, HL_BACKOFF_BASE * (2 ** (attempt - 1)))
+                wait += random.uniform(0, 0.8)
+                print(f"{desc} attempt {attempt}/{HL_MAX_ATTEMPTS}: 429 限流，全局冷却 {wait:.1f}s")
+                HL_LIMITER.penalize(wait)
+                continue
+            elif code >= 500 or code == 408:
+                last_err = f"Status {code}: {resp.text[:200]}"
+                wait = min(HL_BACKOFF_MAX, 2.0 * (2 ** (attempt - 1))) + random.uniform(0, 0.8)
+                print(f"{desc} attempt {attempt}/{HL_MAX_ATTEMPTS}: {last_err}，{wait:.1f}s 后重试")
+                time.sleep(wait)
+                continue
+            else:
+                last_err = f"Status {code}: {resp.text[:200]}"
+                print(f"{desc} attempt {attempt}/{HL_MAX_ATTEMPTS}: {last_err}（4xx 不重试）")
+                return None, last_err
+        except requests.RequestException as e:
+            last_err = f"{type(e).__name__}: {e}"
+            wait = min(HL_BACKOFF_MAX, 2.0 * (2 ** (attempt - 1))) + random.uniform(0, 0.8)
+            print(f"{desc} attempt {attempt}/{HL_MAX_ATTEMPTS}: 网络异常 {last_err}，{wait:.1f}s 后重试")
+            time.sleep(wait)
+
+    if attempts == 0:
+        return None, f"未发出请求（超出本轮时间预算）。Last error: {last_err or '无'}"
+    return None, f"Failed after {attempts} attempts. Last error: {last_err}"
 
 def load_config():
     if not os.path.exists(CONFIG_FILE):
@@ -329,14 +474,10 @@ def fetch_user_fills(address, lookback_seconds=2 * 60 * 60):
     Hyperliquid 的 userFillsByTime 接口单次最多返回 2000 笔且按时间升序，
     若一个钱包在窗口内成交超过 2000 笔，直接单次调用会漏掉最新（最关键）的
     那批成交。这里通过不断前移 startTime 游标分页拉取，保证巨量平仓也不会漏。
+    每个请求都走 hl_info_post（全局节流 + 429/5xx 退避重试）。
     返回 (成交列表[按时间倒序], 错误信息)。
     """
-    url = "https://api.hyperliquid.xyz/info"
     start_time_ms = int((time.time() - lookback_seconds) * 1000)
-    headers = {
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    }
 
     all_fills = []
     local_seen = set()
@@ -349,30 +490,17 @@ def fetch_user_fills(address, lookback_seconds=2 * 60 * 60):
             "user": address,
             "startTime": cursor_start
         }
+        desc = f"[{address[:6]}…{address[-4:]}] fills"
+        data, err = hl_info_post(payload, timeout=15, desc=desc)
 
-        data = None
-        last_err = ""
-        for attempt in range(3):
-            try:
-                resp = requests.post(url, json=payload, headers=headers, timeout=15)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    if not isinstance(data, list):
-                        err = f"API Error Payload: {data}"
-                        print(f"[{address}] Fetch failed: {err}")
-                        return [], err
-                    break
-                else:
-                    last_err = f"Status {resp.status_code}: {resp.text}"
-                    print(f"[{address}] Fetch failed attempt {attempt+1}: {last_err}")
-                    time.sleep(2)
-            except Exception as e:
-                last_err = str(e)
-                print(f"[{address}] Exception when fetching fills attempt {attempt+1}: {last_err}")
-                time.sleep(2)
+        if err:
+            print(f"[{address}] Fetch failed: {err}")
+            return [], err
 
-        if data is None:
-            return [], f"Failed after 3 attempts. Last error: {last_err}"
+        if not isinstance(data, list):
+            err = f"API Error Payload: {data}"
+            print(f"[{address}] Fetch failed: {err}")
+            return [], err
 
         if not data:
             break
@@ -415,86 +543,65 @@ def fetch_spot_name_map():
 
     返回 (映射字典, 错误信息)。失败时映射为 None，由调用方决定降级策略。
     """
-    url = "https://api.hyperliquid.xyz/info"
-    headers = {
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    }
     payload = {"type": "spotMeta"}
-    last_err = ""
+    data, err = hl_info_post(payload, timeout=15, desc="[spotMeta]")
+    if err:
+        print(f"spotMeta fetch failed: {err}")
+        return None, err
 
-    for attempt in range(3):
+    if not isinstance(data, dict):
+        err = f"Unexpected payload type: {type(data).__name__}"
+        print(f"spotMeta fetch failed: {err}")
+        return None, err
+
+    tokens = data.get("tokens") or []
+    universe = data.get("universe") or []
+    if not tokens or not universe:
+        err = "spotMeta returned empty tokens/universe"
+        print(f"spotMeta fetch failed: {err}")
+        return None, err
+
+    # token index -> token name
+    token_name = {}
+    for t in tokens:
         try:
-            resp = requests.post(url, json=payload, headers=headers, timeout=15)
-            if resp.status_code != 200:
-                last_err = f"Status {resp.status_code}: {resp.text[:200]}"
-                print(f"spotMeta fetch failed attempt {attempt+1}: {last_err}")
-                time.sleep(2)
-                continue
+            token_name[int(t.get("index"))] = str(t.get("name") or "").strip()
+        except (TypeError, ValueError):
+            continue
 
-            data = resp.json()
-            if not isinstance(data, dict):
-                last_err = f"Unexpected payload type: {type(data).__name__}"
-                print(f"spotMeta fetch failed attempt {attempt+1}: {last_err}")
-                time.sleep(2)
-                continue
+    name_map = {}
+    for u in universe:
+        try:
+            market_id = int(u.get("index"))
+        except (TypeError, ValueError):
+            continue
+        raw_name = str(u.get("name") or "").strip()
+        pair = u.get("tokens") or []
 
-            tokens = data.get("tokens") or []
-            universe = data.get("universe") or []
-            if not tokens or not universe:
-                last_err = "spotMeta returned empty tokens/universe"
-                print(f"spotMeta fetch failed attempt {attempt+1}: {last_err}")
-                time.sleep(2)
-                continue
+        if raw_name and not raw_name.startswith("@"):
+            # 少数 canonical 市场（如 PURR/USDC）自带真名，直接用
+            display = raw_name
+        elif len(pair) >= 2:
+            base = token_name.get(int(pair[0]), "")
+            quote = token_name.get(int(pair[1]), "")
+            if base and quote:
+                display = f"{base}/{quote}"
+            elif base:
+                display = base
+            else:
+                display = ""
+        else:
+            display = ""
 
-            # token index -> token name
-            token_name = {}
-            for t in tokens:
-                try:
-                    token_name[int(t.get("index"))] = str(t.get("name") or "").strip()
-                except (TypeError, ValueError):
-                    continue
+        if display:
+            name_map[f"@{market_id}"] = display
 
-            name_map = {}
-            for u in universe:
-                try:
-                    market_id = int(u.get("index"))
-                except (TypeError, ValueError):
-                    continue
-                raw_name = str(u.get("name") or "").strip()
-                pair = u.get("tokens") or []
+    if not name_map:
+        err = "spotMeta parsed into an empty map"
+        print(f"spotMeta fetch failed: {err}")
+        return None, err
 
-                if raw_name and not raw_name.startswith("@"):
-                    # 少数 canonical 市场（如 PURR/USDC）自带真名，直接用
-                    display = raw_name
-                elif len(pair) >= 2:
-                    base = token_name.get(int(pair[0]), "")
-                    quote = token_name.get(int(pair[1]), "")
-                    if base and quote:
-                        display = f"{base}/{quote}"
-                    elif base:
-                        display = base
-                    else:
-                        display = ""
-                else:
-                    display = ""
-
-                if display:
-                    name_map[f"@{market_id}"] = display
-
-            if not name_map:
-                last_err = "spotMeta parsed into an empty map"
-                print(f"spotMeta fetch failed attempt {attempt+1}: {last_err}")
-                time.sleep(2)
-                continue
-
-            return name_map, None
-        except Exception as e:
-            last_err = str(e)
-            print(f"spotMeta exception attempt {attempt+1}: {last_err}")
-            time.sleep(2)
-
-    return None, last_err or "unknown error"
+    return name_map, None
 
 
 def load_spot_name_cache():
@@ -554,28 +661,17 @@ def resolve_coin_name(coin, spot_map):
 
 def fetch_position_state(address):
     """获取地址当前持仓快照，用于检测「全部平仓/大幅减仓」等关键事件。"""
-    url = "https://api.hyperliquid.xyz/info"
     payload = {"type": "clearinghouseState", "user": address}
-    headers = {
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    }
-    data = None
-    last_err = ""
-    for attempt in range(3):
-        try:
-            # 连接超时 10s，读超时 30s：clearinghouseState 偶发响应慢，给足时间
-            resp = requests.post(url, json=payload, headers=headers, timeout=(10, 30))
-            resp.raise_for_status()
-            data = resp.json()
-            break
-        except Exception as e:
-            last_err = str(e)
-            print(f"[{address}] position snapshot attempt {attempt+1} failed: {last_err}")
-            time.sleep(2)
+    desc = f"[{address[:6]}…{address[-4:]}] 持仓"
+    # 连接超时 10s，读超时 30s：clearinghouseState 偶发响应慢，给足时间
+    data, err = hl_info_post(payload, timeout=(10, 30), desc=desc)
 
-    if data is None:
-        return None, f"Failed after 3 attempts. Last error: {last_err}"
+    if err:
+        print(f"[{address}] position snapshot failed: {err}")
+        return None, err
+
+    if not isinstance(data, dict):
+        return None, f"Unexpected payload type: {type(data).__name__}"
 
     position_count = 0
     total_notional = 0.0
@@ -776,6 +872,10 @@ def main():
             print(f"Warning: {len(_UNRESOLVED_SPOT)} 个现货编号未能翻译成币名（可能为新上架市场）: {preview}")
 
 def _main_impl():
+    global HL_REQUEST_DEADLINE
+    # 整轮时间预算：超过就停止重试并带着错误报告收尾，避免被 20 分钟的 SIGALRM 硬杀
+    HL_REQUEST_DEADLINE = time.monotonic() + HL_RUN_BUDGET_SECONDS
+
     seen_tids, last_update_id, position_state = load_seen_trades_and_offset()
     new_update_id = process_telegram_commands(last_update_id, seen_tids)
 

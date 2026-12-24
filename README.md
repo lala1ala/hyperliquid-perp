@@ -95,3 +95,21 @@ git push -u origin main
 }
 ```
 保存并提交（Commit）修改后，机器人下一次运行就会自动加载新配置。
+
+---
+
+## ⚠️ 限流与退避（2026-12-24 起）
+
+2026-12-24 出现过一次「⚠️ 获取警告：API 错误 / 持仓快照错误：Status 429: null / 429 Client Error: Too Many Requests」，整批钱包都失败。
+
+**原因**：Hyperliquid 对 REST 的限流是**按 IP 的聚合 weight，1200/分钟**（`userFillsByTime` 一次 20 权重，另加每 20 条成交 +1；`clearinghouseState` 只有 2）。脚本每轮要为每个地址发 2 个请求，25 个地址 ≈ 51 次 `/info` ≈ 600+ 权重；原来 3 个线程无节流并发打完，几秒就吃光这一分钟的额度；429 之后也只是「3 次 × 固定睡 2 秒」，三次全落在同一个限流窗口里。GitHub Actions 的出口 IP 还是共享的，更容易撞到。
+
+**已改**（`hyperliquid_polling_tracker.py` 里的 `hl_info_post` / `_HLRateLimiter`）：
+- 所有 `/info` 请求共享一个全局限速器：相邻两次发起至少间隔 `HL_MIN_INTERVAL = 2.0` 秒（一轮 51 次 ≈ 100 秒）；
+- 429 时优先读 `Retry-After`，没有就指数退避 4→8→16→32→60 秒（+随机抖动），并且**全局冷却**——其它线程一起等，不再继续撞；
+- 5xx / 网络异常同样指数退避；其它 4xx 不重试；单个请求最多 8 次尝试；
+- 整轮有 14 分钟时间预算（`HL_RUN_BUDGET_SECONDS`），超时带着错误报告收尾，不会被 20 分钟的 SIGALRM 硬杀；
+- 工作流加了 `concurrency`，上一轮没跑完时下一轮排队，不再叠着跑。
+
+改这块代码后请先跑 `python test_rate_limit.py`（不联网，工作流里每轮也会自动先跑）。
+

@@ -10,6 +10,11 @@ on:
 jobs:
   run-tracker:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+    # 同一时刻只跑一轮：上一轮还没结束（例如在等 429 冷却）时，下一轮排队而不是叠上来一起打接口
+    concurrency:
+      group: hl-wallet-tracker
+      cancel-in-progress: false
 
     permissions:
       # 允许工作流向仓库提交/推送文件 (seen_trades.json + hl_tracker_config.json)
@@ -30,6 +35,10 @@ jobs:
       run: |
         python -m pip install --upgrade pip
         pip install requests
+
+    - name: Run Rate-limit Regression Test
+      # 不联网的限流/退避回归测试（test_rate_limit.py），防止以后改代码把节流删掉再次 429
+      run: python test_rate_limit.py
 
     - name: Run Tracker Script
       env:
