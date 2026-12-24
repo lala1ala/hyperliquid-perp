@@ -1,6 +1,6 @@
 {
-"updated_at": 1797791455765,
-"count": 362,
+"updated_at": 1798079456557,
+"count": 363,
 "map": {
 "@0": "PURR/USDC",
 "@1": "HFUN/USDC",
@@ -363,6 +363,7 @@
 "@1197": "CIGAR/USDC",
 "@1198": "EACCAT/USDC",
 "@1199": "BACKKK/USDC",
-"@1200": "LIQDV/USDC"
+"@1200": "LIQDV/USDC",
+"@1311": "ZXMR/USDC"
 }
 }
